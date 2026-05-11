@@ -3,26 +3,29 @@ import pygame
 
 from src.game_state import GameState
 from src.random_bot import RandomBot
+from src.rules import (
+    RESOURCE_TYPES,
+    can_place_initial_settlement,
+    can_place_initial_road,
+    can_build_settlement,
+    can_build_road,
+    can_build_free_road,
+    can_build_city,
+)
 
 
 class CatanGUI:
     """
     Visual Catan interface.
 
-    Controls:
-    - Left click: buttons, tiles, intersections, roads, resource cards
-    - Mouse wheel: zoom in/out
-    - Right click + drag: move/pan around the board
-
-    Current behavior:
-    - Human performs setup placements.
-    - Bot setup moves happen automatically.
-    - Human rolls dice during normal turns.
-    - Human builds using legal rules/resources from GameState.
-    - Human can trade with the bank using 4:1, 3:1, or 2:1 port rules.
-    - If 7 is rolled, human selects a tile, then clicks Place Robber.
-    - Human clicks Next Move when finished.
-    - Bot automatically takes its turn.
+    Main interaction style:
+    - Click a corner/intersection to open a settlement/city confirmation popup.
+    - Click an edge/road spot to open a road confirmation popup.
+    - If an action is illegal, the popup still appears but shows an X/disabled state.
+    - Roll, trade, buy dev card, next turn, robber, and discard are handled from the bottom bar.
+    - Human can choose exact cards to discard after a 7.
+    - Human resource deck only shows cards with count > 0.
+    - Development cards are clickable and playable from the bottom dev-card row.
     """
 
     def __init__(self, game_state: GameState):
@@ -43,15 +46,33 @@ class CatanGUI:
         self.font = pygame.font.SysFont(None, 30)
         self.medium_font = pygame.font.SysFont(None, 24)
         self.small_font = pygame.font.SysFont(None, 19)
+        self.tiny_font = pygame.font.SysFont(None, 16)
+        self.large_font = pygame.font.SysFont(None, 38)
 
-        # Board drawing settings
-        self.scale = 68
+        self.right_panel_x = 970
+        self.right_panel_width = 310
+
+        self.bottom_panel_y = 710
+        self.bottom_panel_height = 170
+
+        self.board_view_rect = pygame.Rect(0, 0, self.right_panel_x, self.bottom_panel_y)
+        self.bottom_hud_rect = pygame.Rect(
+            16,
+            self.bottom_panel_y + 10,
+            self.right_panel_x - 32,
+            self.bottom_panel_height,
+        )
+
+        self.log_rect = pygame.Rect(self.right_panel_x + 12, 14, self.right_panel_width - 24, 315)
+        self.card_bar_rect = pygame.Rect(self.right_panel_x + 12, 345, self.right_panel_width - 24, 96)
+        self.player_panel_area = pygame.Rect(self.right_panel_x + 12, 465, self.right_panel_width - 24, 415)
+
+        self.scale = 62
         self.min_scale = 35
         self.max_scale = 130
-        self.offset_x = self.width // 2
-        self.offset_y = self.height // 2 + 40
+        self.offset_x = self.board_view_rect.centerx
+        self.offset_y = self.board_view_rect.centery + 25
 
-        # Pan state
         self.is_panning = False
         self.last_mouse_pos: tuple[int, int] | None = None
 
@@ -59,13 +80,24 @@ class CatanGUI:
         self.selected_edge_id: int | None = None
         self.selected_robber_tile_id: int | None = None
 
-        # Trade state
+        self.context_popup_rects: dict[str, pygame.Rect] = {}
+        self.context_popup_anchor: tuple[int, int] | None = None
+        self.context_popup_kind: str | None = None
+
+        self.resource_types = list(RESOURCE_TYPES)
+
         self.trade_mode = False
         self.trade_give_resource: str | None = None
         self.trade_receive_resource: str | None = None
+        self.trade_selected_count = 0
         self.resource_card_rects: dict[str, pygame.Rect] = {}
+        self.receive_card_rects: dict[str, pygame.Rect] = {}
 
-        self.resource_types = ["brick", "lumber", "wool", "grain", "ore"]
+        self.discard_selection = {resource: 0 for resource in self.resource_types}
+
+        # Clickable development-card UI.
+        self.dev_card_rects: dict[str, pygame.Rect] = {}
+        self.resource_choice_rects: dict[str, pygame.Rect] = {}
 
         self.terrain_colors = {
             "brick": (180, 80, 50),
@@ -76,19 +108,56 @@ class CatanGUI:
             "desert": (220, 190, 130),
         }
 
-        self.buttons = {
-            "roll_dice": pygame.Rect(20, 105, 130, 40),
-            "build_settlement": pygame.Rect(165, 105, 170, 40),
-            "build_road": pygame.Rect(350, 105, 130, 40),
-            "build_city": pygame.Rect(495, 105, 130, 40),
-            "trade": pygame.Rect(640, 105, 110, 40),
-            "next_move": pygame.Rect(765, 105, 145, 40),
-            "place_robber": pygame.Rect(925, 105, 150, 40),
+        self.resource_labels = {
+            "brick": "Brick",
+            "lumber": "Wood",
+            "wool": "Sheep",
+            "grain": "Wheat",
+            "ore": "Ore",
         }
 
+        self.dev_card_labels = {
+            "knight": "Knight",
+            "victory_point": "VP",
+            "road_building": "Roads",
+            "year_of_plenty": "Plenty",
+            "monopoly": "Mono",
+        }
+
+        self.dev_card_full_names = {
+            "knight": "Knight",
+            "victory_point": "Victory Point",
+            "road_building": "Road Building",
+            "year_of_plenty": "Year of Plenty",
+            "monopoly": "Monopoly",
+        }
+
+        self.buttons: dict[str, pygame.Rect] = {}
+        self.gui_log: list[str] = []
+        self.last_seen_status_text = ""
+
+        self.update_layout_rects()
+
     # -------------------------
-    # Coordinate conversion / zoom / pan
+    # Layout helpers
     # -------------------------
+
+    def update_layout_rects(self) -> None:
+        button_w = 80
+        button_h = 58
+        gap = 8
+
+        y = self.bottom_hud_rect.y + 94
+        start_x = self.bottom_hud_rect.x + 300
+
+        self.buttons = {
+            "roll_dice": pygame.Rect(start_x, y, button_w, button_h),
+            "trade": pygame.Rect(start_x + 1 * (button_w + gap), y, button_w, button_h),
+            "buy_development_card": pygame.Rect(start_x + 2 * (button_w + gap), y, button_w + 20, button_h),
+            "next_move": pygame.Rect(start_x + 3 * (button_w + gap) + 20, y, button_w, button_h),
+            "place_robber": pygame.Rect(start_x + 4 * (button_w + gap) + 20, y, button_w, button_h),
+            "confirm_discard": pygame.Rect(start_x + 5 * (button_w + gap) + 20, y, button_w + 20, button_h),
+        }
 
     def board_to_screen(self, x: float, y: float) -> tuple[int, int]:
         screen_x = int(self.offset_x + x * self.scale)
@@ -101,16 +170,7 @@ class CatanGUI:
         return board_x, board_y
 
     def zoom_at_mouse(self, mouse_pos: tuple[int, int], zoom_direction: int) -> None:
-        """
-        Zooms around the mouse pointer.
-
-        zoom_direction:
-            positive = zoom in
-            negative = zoom out
-        """
-
         mouse_x, mouse_y = mouse_pos
-
         board_x_before, board_y_before = self.screen_to_board(mouse_x, mouse_y)
 
         zoom_factor = 1.12 if zoom_direction > 0 else 1 / 1.12
@@ -118,8 +178,6 @@ class CatanGUI:
         new_scale = max(self.min_scale, min(self.max_scale, new_scale))
 
         self.scale = new_scale
-
-        # Keep the same board coordinate under the mouse after zooming.
         self.offset_x = int(mouse_x - board_x_before * self.scale)
         self.offset_y = int(mouse_y + board_y_before * self.scale)
 
@@ -152,6 +210,8 @@ class CatanGUI:
     # -------------------------
 
     def draw(self) -> None:
+        self.update_gui_log()
+
         self.screen.fill((35, 120, 170))
 
         self.draw_tiles()
@@ -159,12 +219,11 @@ class CatanGUI:
         self.draw_intersections()
         self.draw_ports()
 
-        self.draw_top_panel()
-        self.draw_buttons()
-        self.draw_dice_panel()
-        self.draw_trade_panel()
-        self.draw_resource_cards()
-        self.draw_player_panels()
+        self.draw_top_banner()
+        self.draw_right_sidebar()
+        self.draw_bottom_hud()
+        self.draw_context_popup()
+        self.draw_development_choice_panel()
 
         pygame.display.flip()
 
@@ -251,20 +310,11 @@ class CatanGUI:
                 pygame.draw.circle(self.screen, (255, 255, 255), (x, y), max(5, radius // 3))
 
             if self.scale >= 55:
-                id_text = self.small_font.render(str(intersection.id), True, (0, 0, 0))
+                id_text = self.tiny_font.render(str(intersection.id), True, (0, 0, 0))
                 id_rect = id_text.get_rect(center=(x, y))
                 self.screen.blit(id_text, id_rect)
 
     def draw_ports(self) -> None:
-        """
-        Draws each port once, centered on the coastal edge that owns the port.
-
-        Important:
-        A port is stored on both intersections of a coastal edge, because
-        either intersection gives port access. But visually, it should appear
-        only once.
-        """
-
         if self.scale < 45:
             return
 
@@ -274,7 +324,6 @@ class CatanGUI:
             intersection_a = self.board.get_intersection(edge.intersection_a_id)
             intersection_b = self.board.get_intersection(edge.intersection_b_id)
 
-            # A valid port edge has the same port type on both endpoints.
             if intersection_a.port is None:
                 continue
 
@@ -297,7 +346,6 @@ class CatanGUI:
             mid_x = (ax + bx) // 2
             mid_y = (ay + by) // 2
 
-            # Push the label outward from the board center.
             center_x = self.offset_x
             center_y = self.offset_y
 
@@ -315,7 +363,6 @@ class CatanGUI:
 
             text = self.small_font.render(label, True, (0, 0, 0))
             rect = text.get_rect(center=(label_x, label_y))
-
             bg_rect = rect.inflate(10, 6)
 
             pygame.draw.rect(self.screen, (245, 245, 245), bg_rect, border_radius=4)
@@ -323,101 +370,919 @@ class CatanGUI:
             self.screen.blit(text, rect)
 
     # -------------------------
-    # Panels and buttons
+    # Top / right / bottom UI
     # -------------------------
 
-    def draw_top_panel(self) -> None:
-        panel_rect = pygame.Rect(0, 0, self.width, 95)
-        pygame.draw.rect(self.screen, (240, 240, 240), panel_rect)
-        pygame.draw.line(self.screen, (0, 0, 0), (0, 95), (self.width, 95), 2)
+    def draw_top_banner(self) -> None:
+        current = self.game_state.get_current_player()
 
-        title = self.font.render("Catan AI", True, (0, 0, 0))
-        self.screen.blit(title, (20, 10))
+        banner = pygame.Rect(290, 18, 430, 42)
+        pygame.draw.rect(self.screen, (238, 233, 224), banner, border_radius=4)
+        pygame.draw.rect(self.screen, (55, 55, 55), banner, 2, border_radius=4)
+
+        roll_text = "-"
+        if self.game_state.last_roll is not None:
+            roll_text = str(self.game_state.last_roll)
+
+        text = f"Phase: {self.game_state.phase} | Turn: {current.name} | Roll: {roll_text}"
+        surface = self.medium_font.render(text, True, (0, 0, 0))
+        rect = surface.get_rect(center=banner.center)
+        self.screen.blit(surface, rect)
+
+    def draw_right_sidebar(self) -> None:
+        self.draw_log_panel()
+        self.draw_card_bar_panel()
+        self.draw_player_panels()
+
+    def draw_log_panel(self) -> None:
+        pygame.draw.rect(self.screen, (238, 233, 224), self.log_rect, border_radius=4)
+        pygame.draw.rect(self.screen, (40, 40, 40), self.log_rect, 2, border_radius=4)
+
+        title = self.medium_font.render("Game Log", True, (0, 0, 0))
+        self.screen.blit(title, (self.log_rect.x + 14, self.log_rect.y + 12))
+
+        pygame.draw.line(
+            self.screen,
+            (170, 170, 170),
+            (self.log_rect.x + 12, self.log_rect.y + 42),
+            (self.log_rect.right - 12, self.log_rect.y + 42),
+            1,
+        )
+
+        y = self.log_rect.y + 55
+        visible_lines = self.gui_log[-11:]
+
+        for line in visible_lines:
+            wrapped = self.wrap_text(line, 38)
+
+            for wrapped_line in wrapped[:2]:
+                surface = self.small_font.render(wrapped_line, True, (0, 0, 0))
+                self.screen.blit(surface, (self.log_rect.x + 14, y))
+                y += 20
+
+            y += 4
+
+            if y > self.log_rect.bottom - 22:
+                break
+
+    def draw_card_bar_panel(self) -> None:
+        pygame.draw.rect(self.screen, (238, 233, 224), self.card_bar_rect, border_radius=4)
+        pygame.draw.rect(self.screen, (40, 40, 40), self.card_bar_rect, 2, border_radius=4)
+
+        human = self.game_state.get_player(0)
+        self.game_state.ensure_development_fields(human)
+
+        start_x = self.card_bar_rect.x + 14
+        y = self.card_bar_rect.y + 17
+
+        dev_total = sum(human.development_cards.values())
+        card_total = human.total_resource_count()
+
+        bank_box = pygame.Rect(start_x, y, 42, 52)
+        pygame.draw.rect(self.screen, (210, 195, 150), bank_box, border_radius=5)
+        pygame.draw.rect(self.screen, (80, 70, 45), bank_box, 2, border_radius=5)
+        bank_text = self.tiny_font.render("Bank", True, (0, 0, 0))
+        self.screen.blit(bank_text, (bank_box.x + 7, bank_box.y + 18))
+
+        resource_box = pygame.Rect(start_x + 58, y, 70, 52)
+        pygame.draw.rect(self.screen, (80, 170, 215), resource_box, border_radius=5)
+        pygame.draw.rect(self.screen, (30, 90, 140), resource_box, 2, border_radius=5)
+        self.screen.blit(self.small_font.render("Cards", True, (0, 0, 0)), (resource_box.x + 8, resource_box.y + 6))
+        self.screen.blit(self.medium_font.render(str(card_total), True, (0, 0, 0)), (resource_box.x + 26, resource_box.y + 27))
+
+        dev_box = pygame.Rect(start_x + 138, y, 70, 52)
+        pygame.draw.rect(self.screen, (130, 100, 190), dev_box, border_radius=5)
+        pygame.draw.rect(self.screen, (70, 50, 120), dev_box, 2, border_radius=5)
+        self.screen.blit(self.small_font.render("Dev", True, (0, 0, 0)), (dev_box.x + 15, dev_box.y + 6))
+        self.screen.blit(self.medium_font.render(str(dev_total), True, (0, 0, 0)), (dev_box.x + 28, dev_box.y + 27))
+
+        remaining = len(getattr(self.game_state, "development_deck", []))
+        remain_text = self.small_font.render(f"Deck {remaining}", True, (0, 0, 0))
+        self.screen.blit(remain_text, (start_x + 218, y + 17))
+
+    def draw_bottom_hud(self) -> None:
+        pygame.draw.rect(self.screen, (236, 231, 220), self.bottom_hud_rect, border_radius=8)
+        pygame.draw.rect(self.screen, (45, 45, 45), self.bottom_hud_rect, 2, border_radius=8)
+
+        self.draw_status_box()
+        self.draw_resource_cards()
+        self.draw_dice_panel()
+        self.draw_buttons()
+        self.draw_dev_cards_bottom()
+
+    def draw_status_box(self) -> None:
+        status_rect = pygame.Rect(
+            self.bottom_hud_rect.x + 12,
+            self.bottom_hud_rect.y + 18,
+            260,
+            130,
+        )
+
+        pygame.draw.rect(self.screen, (248, 246, 240), status_rect, border_radius=6)
+        pygame.draw.rect(self.screen, (130, 130, 130), status_rect, 2, border_radius=6)
 
         current = self.game_state.get_current_player()
 
-        roll_text = self.game_state.last_roll
-        if roll_text is None:
-            roll_text = "-"
+        title = self.medium_font.render("Current Status", True, (0, 0, 0))
+        self.screen.blit(title, (status_rect.x + 14, status_rect.y + 12))
 
-        game_info = (
-            f"Phase: {self.game_state.phase} | "
-            f"Turn: {current.name} | "
-            f"Last roll: {roll_text} | "
-            f"Zoom: {int(self.scale)}"
+        lines = [
+            f"Turn: {current.name}",
+            f"Phase: {self.game_state.phase}",
+            f"Selected: {self.get_selected_label()}",
+            self.truncate_text(self.game_state.status_text, 28),
+        ]
+
+        y = status_rect.y + 42
+        for line in lines:
+            surface = self.small_font.render(line, True, (0, 0, 0))
+            self.screen.blit(surface, (status_rect.x + 14, y))
+            y += 23
+
+    def draw_dice_panel(self) -> None:
+        dice_panel = pygame.Rect(
+            self.bottom_hud_rect.right - 92,
+            self.bottom_hud_rect.y + 18,
+            78,
+            42,
         )
 
-        info_surface = self.medium_font.render(game_info, True, (0, 0, 0))
-        self.screen.blit(info_surface, (20, 42))
+        pygame.draw.rect(self.screen, (248, 246, 240), dice_panel, border_radius=6)
+        pygame.draw.rect(self.screen, (130, 130, 130), dice_panel, 2, border_radius=6)
 
-        status = self.truncate_text(self.game_state.status_text, 110)
-        status_surface = self.small_font.render(status, True, (0, 0, 0))
-        self.screen.blit(status_surface, (20, 68))
+        dice = getattr(self.game_state, "last_dice", None)
+        dice_x = dice_panel.x + 7
+        dice_y = dice_panel.y + 6
+
+        if dice is None:
+            self.draw_die(dice_x, dice_y, None, size=30)
+            self.draw_die(dice_x + 36, dice_y, None, size=30)
+        else:
+            self.draw_die(dice_x, dice_y, dice[0], size=30)
+            self.draw_die(dice_x + 36, dice_y, dice[1], size=30)
 
     def draw_buttons(self) -> None:
         labels = {
-            "roll_dice": "Roll Dice",
-            "build_settlement": "Build Settlement",
-            "build_road": "Build Road",
-            "build_city": "Build City",
+            "roll_dice": "Roll",
             "trade": "Trade",
-            "next_move": "Next Move",
-            "place_robber": "Place Robber",
+            "buy_development_card": "Buy Dev",
+            "next_move": "Next",
+            "place_robber": "Robber",
+            "confirm_discard": "Discard",
+        }
+
+        icons = {
+            "roll_dice": "D",
+            "trade": "T",
+            "buy_development_card": "DEV",
+            "next_move": "N",
+            "place_robber": "R",
+            "confirm_discard": "X",
         }
 
         for action, rect in self.buttons.items():
-            color = (220, 220, 220)
+            available = self.button_is_available(action)
 
-            if self.game_state.selected_action == action:
-                color = (255, 230, 120)
+            color = (190, 225, 235)
+            border_color = (50, 120, 140)
+
+            if action == "roll_dice":
+                color = (95, 205, 115) if available else (150, 170, 150)
+                border_color = (20, 110, 40)
+
+            elif action == "next_move":
+                color = (95, 155, 235) if available else (145, 155, 175)
+                border_color = (30, 80, 170)
+
+            elif action == "confirm_discard":
+                color = (235, 110, 95) if available else (175, 145, 140)
+                border_color = (160, 35, 25)
+
+            elif action == "buy_development_card":
+                color = (160, 130, 210) if available else (170, 170, 170)
+                border_color = (80, 50, 130)
 
             if action == "trade" and self.trade_mode:
                 color = (255, 230, 120)
+                border_color = (170, 125, 20)
 
             if action == "place_robber" and self.selected_robber_tile_id is not None:
                 color = (255, 230, 120)
+                border_color = (170, 125, 20)
 
-            if not self.button_is_available(action):
+            if not available and action not in ("roll_dice", "next_move", "confirm_discard", "buy_development_card"):
                 color = (170, 170, 170)
+                border_color = (90, 90, 90)
+
+            pygame.draw.rect(self.screen, color, rect, border_radius=8)
+            pygame.draw.rect(self.screen, (255, 255, 255), rect, 2, border_radius=8)
+            pygame.draw.rect(self.screen, border_color, rect, 2, border_radius=8)
+
+            icon_text = self.medium_font.render(icons[action], True, (0, 0, 0))
+            icon_rect = icon_text.get_rect(center=(rect.centerx, rect.y + 21))
+            self.screen.blit(icon_text, icon_rect)
+
+            label_text = self.small_font.render(labels[action], True, (0, 0, 0))
+            label_rect = label_text.get_rect(center=(rect.centerx, rect.y + 45))
+            self.screen.blit(label_text, label_rect)
+
+    def draw_resource_cards(self) -> None:
+        human = self.game_state.get_player(0)
+
+        card_width = 64
+        card_height = 52
+        gap = 8
+
+        start_x = self.bottom_hud_rect.x + 300
+        start_y = self.bottom_hud_rect.y + 18
+
+        self.resource_card_rects = {}
+
+        visible_resources = [
+            resource
+            for resource in self.resource_types
+            if human.resources[resource] > 0
+        ]
+
+        if not visible_resources:
+            empty_text = self.small_font.render("No resource cards", True, (0, 0, 0))
+            self.screen.blit(empty_text, (start_x, start_y + 16))
+        else:
+            for i, resource in enumerate(visible_resources):
+                x = start_x + i * (card_width + gap)
+                y = start_y
+
+                rect = pygame.Rect(x, y, card_width, card_height)
+                self.resource_card_rects[resource] = rect
+
+                color = self.terrain_colors[resource]
+
+                border_color = (40, 40, 40)
+                border_width = 2
+
+                if getattr(self.game_state, "must_discard", False):
+                    if self.discard_selection[resource] > 0:
+                        border_color = (255, 80, 80)
+                        border_width = 5
+
+                elif self.trade_give_resource == resource:
+                    border_color = (255, 255, 255)
+                    border_width = 5
+
+                pygame.draw.rect(self.screen, color, rect, border_radius=6)
+                pygame.draw.rect(self.screen, border_color, rect, border_width, border_radius=6)
+
+                name_text = self.tiny_font.render(self.resource_labels[resource], True, (0, 0, 0))
+                count_text = self.medium_font.render(str(human.resources[resource]), True, (0, 0, 0))
+
+                self.screen.blit(name_text, (x + 6, y + 6))
+                self.screen.blit(count_text, (x + 8, y + 25))
+
+                if getattr(self.game_state, "must_discard", False):
+                    selected = self.discard_selection[resource]
+                    selected_text = self.tiny_font.render(f"sel {selected}", True, (0, 0, 0))
+                    self.screen.blit(selected_text, (x + 34, y + 31))
+
+                elif self.trade_mode and self.trade_give_resource == resource:
+                    ratio = self.game_state.get_player_trade_ratio(0, resource)
+                    selected_text = self.tiny_font.render(
+                        f"{self.trade_selected_count}/{ratio}",
+                        True,
+                        (0, 0, 0),
+                    )
+                    self.screen.blit(selected_text, (x + 34, y + 31))
+
+                elif self.game_state.phase == "normal":
+                    ratio = self.game_state.get_player_trade_ratio(0, resource)
+                    ratio_text = self.tiny_font.render(f"{ratio}:1", True, (0, 0, 0))
+                    self.screen.blit(ratio_text, (x + 38, y + 31))
+
+        self.draw_trade_receive_options()
+        self.draw_discard_summary()
+
+    def draw_trade_receive_options(self) -> None:
+        self.receive_card_rects = {}
+
+        if not self.trade_mode:
+            return
+
+        if self.trade_give_resource is None:
+            return
+
+        ratio = self.game_state.get_player_trade_ratio(0, self.trade_give_resource)
+
+        if self.trade_selected_count < ratio:
+            return
+
+        card_width = 58
+        card_height = 36
+        gap = 7
+
+        start_x = self.bottom_hud_rect.x + 300
+        start_y = self.bottom_hud_rect.y + 74
+
+        label = self.tiny_font.render("Receive:", True, (0, 0, 0))
+        self.screen.blit(label, (start_x, start_y - 15))
+
+        receive_options = [
+            resource
+            for resource in self.resource_types
+            if resource != self.trade_give_resource
+        ]
+
+        for i, resource in enumerate(receive_options):
+            x = start_x + i * (card_width + gap)
+            y = start_y
+
+            rect = pygame.Rect(x, y, card_width, card_height)
+            self.receive_card_rects[resource] = rect
+
+            pygame.draw.rect(self.screen, self.terrain_colors[resource], rect, border_radius=5)
+            pygame.draw.rect(self.screen, (30, 30, 30), rect, 2, border_radius=5)
+
+            name_text = self.tiny_font.render(self.resource_labels[resource], True, (0, 0, 0))
+            self.screen.blit(name_text, (x + 5, y + 11))
+
+    def draw_discard_summary(self) -> None:
+        if not getattr(self.game_state, "must_discard", False):
+            return
+
+        selected_total = sum(self.discard_selection.values())
+        required = self.game_state.discard_required_count
+        remaining = max(0, required - selected_total)
+
+        x = self.bottom_hud_rect.x + 300
+        y = self.bottom_hud_rect.y + 74
+
+        text = f"Discard selected: {selected_total}/{required} | Remaining: {remaining}"
+        surface = self.small_font.render(text, True, (150, 0, 0))
+        self.screen.blit(surface, (x, y))
+
+        pile_parts = [
+            f"{resource[:3]} x{amount}"
+            for resource, amount in self.discard_selection.items()
+            if amount > 0
+        ]
+
+        if pile_parts:
+            pile_text = ", ".join(pile_parts)
+        else:
+            pile_text = "Click cards to choose discard."
+
+        pile_surface = self.tiny_font.render(pile_text, True, (0, 0, 0))
+        self.screen.blit(pile_surface, (x, y + 22))
+
+    def draw_dev_cards_bottom(self) -> None:
+        human = self.game_state.get_player(0)
+        self.game_state.ensure_development_fields(human)
+
+        self.dev_card_rects = {}
+
+        x = self.bottom_hud_rect.right - 300
+        y = self.bottom_hud_rect.y + 70
+
+        dev_cards = [
+            (card, amount)
+            for card, amount in human.development_cards.items()
+            if amount > 0
+        ]
+
+        if not dev_cards:
+            return
+
+        label = self.tiny_font.render("Development Cards:", True, (0, 0, 0))
+        self.screen.blit(label, (x, y - 16))
+
+        card_w = 54
+        card_h = 34
+        gap = 6
+
+        for i, (card, amount) in enumerate(dev_cards):
+            rect = pygame.Rect(x + i * (card_w + gap), y, card_w, card_h)
+            self.dev_card_rects[card] = rect
+
+            playable = self.dev_card_is_playable(card)
+
+            if card == "victory_point":
+                color = (210, 190, 100)
+                border = (110, 90, 30)
+            elif playable:
+                color = (150, 120, 210)
+                border = (70, 45, 130)
+            else:
+                color = (170, 170, 170)
+                border = (90, 90, 90)
 
             pygame.draw.rect(self.screen, color, rect, border_radius=5)
-            pygame.draw.rect(self.screen, (0, 0, 0), rect, 2, border_radius=5)
+            pygame.draw.rect(self.screen, border, rect, 2, border_radius=5)
 
-            text = self.small_font.render(labels[action], True, (0, 0, 0))
-            text_rect = text.get_rect(center=rect.center)
-            self.screen.blit(text, text_rect)
+            text = self.tiny_font.render(self.dev_card_labels.get(card, card[:4]), True, (0, 0, 0))
+            self.screen.blit(text, (rect.x + 5, rect.y + 5))
 
-    def draw_dice_panel(self) -> None:
-        panel = pygame.Rect(1090, 105, 185, 80)
-        pygame.draw.rect(self.screen, (245, 245, 245), panel, border_radius=8)
-        pygame.draw.rect(self.screen, (0, 0, 0), panel, 2, border_radius=8)
+            amount_text = self.tiny_font.render(str(amount), True, (0, 0, 0))
+            self.screen.blit(amount_text, (rect.right - 12, rect.bottom - 14))
 
-        title = self.medium_font.render("Dice", True, (0, 0, 0))
-        self.screen.blit(title, (1105, 115))
+            if not playable and card != "victory_point":
+                pygame.draw.line(self.screen, (150, 0, 0), rect.topleft, rect.bottomright, 2)
+                pygame.draw.line(self.screen, (150, 0, 0), rect.topright, rect.bottomleft, 2)
 
-        dice = getattr(self.game_state, "last_dice", None)
+    def draw_development_choice_panel(self) -> None:
+        """
+        Shows resource choice buttons for:
+        - Year of Plenty
+        - Monopoly
+        """
 
-        if dice is None:
-            self.draw_die(1155, 130, None)
-            self.draw_die(1210, 130, None)
+        self.resource_choice_rects = {}
+
+        selected_action = getattr(self.game_state, "selected_action", None)
+
+        if selected_action not in ("year_of_plenty_choice", "monopoly_choice"):
+            return
+
+        panel = pygame.Rect(270, 600, 430, 92)
+        pygame.draw.rect(self.screen, (238, 233, 224), panel, border_radius=8)
+        pygame.draw.rect(self.screen, (45, 45, 45), panel, 2, border_radius=8)
+
+        if selected_action == "year_of_plenty_choice":
+            selected_count = len(getattr(self.game_state, "pending_year_of_plenty_choices", []))
+            title_text = f"Year of Plenty: choose {2 - selected_count} more resource(s)"
         else:
-            self.draw_die(1155, 130, dice[0])
-            self.draw_die(1210, 130, dice[1])
+            title_text = "Monopoly: choose resource to take"
 
-        total = "-"
-        if self.game_state.last_roll is not None:
-            total = str(self.game_state.last_roll)
+        title = self.small_font.render(title_text, True, (0, 0, 0))
+        self.screen.blit(title, (panel.x + 14, panel.y + 10))
 
-        total_text = self.small_font.render(f"Total: {total}", True, (0, 0, 0))
-        self.screen.blit(total_text, (1105, 157))
+        card_w = 70
+        card_h = 42
+        gap = 8
+        start_x = panel.x + 14
+        start_y = panel.y + 40
 
-    def draw_die(self, x: int, y: int, value: int | None) -> None:
-        die_rect = pygame.Rect(x, y, 42, 42)
+        for i, resource in enumerate(self.resource_types):
+            x = start_x + i * (card_w + gap)
+            y = start_y
+
+            rect = pygame.Rect(x, y, card_w, card_h)
+            self.resource_choice_rects[resource] = rect
+
+            pygame.draw.rect(self.screen, self.terrain_colors[resource], rect, border_radius=6)
+            pygame.draw.rect(self.screen, (45, 45, 45), rect, 2, border_radius=6)
+
+            label = self.tiny_font.render(self.resource_labels[resource], True, (0, 0, 0))
+            label_rect = label.get_rect(center=rect.center)
+            self.screen.blit(label, label_rect)
+
+    def draw_player_panels(self) -> None:
+        human = self.game_state.get_player(0)
+        bot = self.game_state.get_player(1)
+
+        human_rect = pygame.Rect(self.player_panel_area.x, self.player_panel_area.y, self.player_panel_area.w, 190)
+        bot_rect = pygame.Rect(self.player_panel_area.x, self.player_panel_area.y + 210, self.player_panel_area.w, 190)
+
+        self.draw_single_player_panel(human_rect, human)
+        self.draw_single_player_panel(bot_rect, bot)
+
+    def draw_single_player_panel(self, rect: pygame.Rect, player) -> None:
+        self.game_state.ensure_development_fields(player)
+
+        pygame.draw.rect(self.screen, (238, 233, 224), rect, border_radius=6)
+        pygame.draw.rect(self.screen, player.color, rect, 4, border_radius=6)
+
+        name = self.truncate_text(player.name, 20)
+        title = self.medium_font.render(name, True, (0, 0, 0))
+        self.screen.blit(title, (rect.x + 14, rect.y + 12))
+
+        vp_text = self.large_font.render(str(player.victory_points), True, (0, 0, 0))
+        vp_box = pygame.Rect(rect.right - 58, rect.y + 12, 42, 42)
+        pygame.draw.rect(self.screen, (248, 246, 240), vp_box, border_radius=5)
+        pygame.draw.rect(self.screen, (90, 90, 90), vp_box, 2, border_radius=5)
+        vp_rect = vp_text.get_rect(center=vp_box.center)
+        self.screen.blit(vp_text, vp_rect)
+
+        vp_label = self.tiny_font.render("VP", True, (0, 0, 0))
+        self.screen.blit(vp_label, (vp_box.x + 13, vp_box.bottom + 2))
+
+        y = rect.y + 54
+        x = rect.x + 14
+
+        resource_counts = [
+            ("brick", player.resources["brick"]),
+            ("lumber", player.resources["lumber"]),
+            ("wool", player.resources["wool"]),
+            ("grain", player.resources["grain"]),
+            ("ore", player.resources["ore"]),
+        ]
+
+        for i, (resource, count) in enumerate(resource_counts):
+            mini = pygame.Rect(x + i * 52, y, 42, 46)
+            pygame.draw.rect(self.screen, self.terrain_colors[resource], mini, border_radius=4)
+            pygame.draw.rect(self.screen, (50, 50, 50), mini, 2, border_radius=4)
+
+            count_text = self.small_font.render(str(count), True, (0, 0, 0))
+            count_rect = count_text.get_rect(center=(mini.centerx, mini.centery + 5))
+            self.screen.blit(count_text, count_rect)
+
+            label_text = self.tiny_font.render(resource[:3], True, (0, 0, 0))
+            label_rect = label_text.get_rect(center=(mini.centerx, mini.y + 10))
+            self.screen.blit(label_text, label_rect)
+
+        road_count = self.get_player_piece_count(player, "roads")
+        settlement_count = self.get_player_piece_count(player, "settlements")
+        city_count = self.get_player_piece_count(player, "cities")
+        dev_total = sum(player.development_cards.values())
+        knights = getattr(player, "played_knights", 0)
+
+        stats_y = rect.y + 116
+
+        stats = [
+            f"Roads: {road_count}",
+            f"Settlements: {settlement_count}",
+            f"Cities: {city_count}",
+        ]
+
+        for i, stat in enumerate(stats):
+            surface = self.small_font.render(stat, True, (0, 0, 0))
+            self.screen.blit(surface, (rect.x + 14 + i * 92, stats_y))
+
+        dev_text = self.small_font.render(f"Dev: {dev_total}   Knights: {knights}", True, (0, 0, 0))
+        self.screen.blit(dev_text, (rect.x + 14, rect.y + 142))
+
+        if self.game_state.current_player_id == player.id:
+            turn_marker = self.small_font.render("Current turn", True, (0, 0, 0))
+            self.screen.blit(turn_marker, (rect.x + 14, rect.y + 166))
+
+    # -------------------------
+    # Context popup drawing
+    # -------------------------
+
+    def draw_context_popup(self) -> None:
+        if not self.context_popup_rects or self.context_popup_anchor is None:
+            return
+
+        anchor_x, anchor_y = self.context_popup_anchor
+
+        background = None
+        for rect in self.context_popup_rects.values():
+            if background is None:
+                background = rect.copy()
+            else:
+                background.union_ip(rect)
+
+        if background is None:
+            return
+
+        background = background.inflate(14, 14)
+        pygame.draw.rect(self.screen, (238, 233, 224), background, border_radius=7)
+        pygame.draw.rect(self.screen, (45, 45, 45), background, 2, border_radius=7)
+
+        pygame.draw.line(
+            self.screen,
+            (45, 45, 45),
+            (background.centerx, background.bottom),
+            (anchor_x, anchor_y),
+            2,
+        )
+
+        for action, rect in self.context_popup_rects.items():
+            available = self.context_action_available(action)
+
+            if available:
+                color = (110, 210, 235)
+                border = (30, 110, 140)
+            else:
+                color = (180, 180, 180)
+                border = (90, 90, 90)
+
+            if action == "build_city":
+                color = (150, 120, 220) if available else (180, 180, 180)
+                border = (70, 45, 140) if available else (90, 90, 90)
+
+            if action == "build_settlement":
+                color = (100, 190, 110) if available else (180, 180, 180)
+                border = (30, 120, 40) if available else (90, 90, 90)
+
+            if action == "build_road":
+                color = (180, 130, 90) if available else (180, 180, 180)
+                border = (120, 70, 30) if available else (90, 90, 90)
+
+            pygame.draw.rect(self.screen, color, rect, border_radius=6)
+            pygame.draw.rect(self.screen, (255, 255, 255), rect, 2, border_radius=6)
+            pygame.draw.rect(self.screen, border, rect, 2, border_radius=6)
+
+            icon = self.get_context_action_icon(action)
+            icon_surface = self.medium_font.render(icon, True, (0, 0, 0))
+            icon_rect = icon_surface.get_rect(center=(rect.centerx, rect.centery - 6))
+            self.screen.blit(icon_surface, icon_rect)
+
+            label = self.get_context_action_label(action)
+            label_surface = self.tiny_font.render(label, True, (0, 0, 0))
+            label_rect = label_surface.get_rect(center=(rect.centerx, rect.bottom - 10))
+            self.screen.blit(label_surface, label_rect)
+
+            if not available:
+                pygame.draw.line(self.screen, (150, 0, 0), rect.topleft, rect.bottomright, 4)
+                pygame.draw.line(self.screen, (150, 0, 0), rect.topright, rect.bottomleft, 4)
+
+    def open_intersection_popup(self, intersection_id: int) -> None:
+        intersection = self.board.get_intersection(intersection_id)
+        x, y = self.board_to_screen(intersection.x, intersection.y)
+
+        self.selected_intersection_id = intersection_id
+        self.selected_edge_id = None
+        self.context_popup_kind = "intersection"
+        self.context_popup_anchor = (x, y)
+        self.context_popup_rects = {}
+
+        button_w = 72
+        button_h = 58
+
+        popup_x = max(10, min(self.right_panel_x - 160, x - 80))
+        popup_y = max(10, y - 94)
+
+        if self.game_state.phase == "initial_setup":
+            self.context_popup_rects["build_settlement"] = pygame.Rect(popup_x, popup_y, button_w, button_h)
+            self.game_state.status_text = f"Confirm settlement at intersection {intersection_id}."
+            return
+
+        if intersection.owner == 0 and intersection.building == "settlement":
+            self.context_popup_rects["build_city"] = pygame.Rect(popup_x, popup_y, button_w, button_h)
+            self.game_state.status_text = f"Confirm city upgrade at intersection {intersection_id}."
+            return
+
+        self.context_popup_rects["build_settlement"] = pygame.Rect(popup_x, popup_y, button_w, button_h)
+        self.game_state.status_text = f"Confirm settlement at intersection {intersection_id}."
+
+    def open_edge_popup(self, edge_id: int) -> None:
+        edge = self.board.get_edge(edge_id)
+        a = self.board.get_intersection(edge.intersection_a_id)
+        b = self.board.get_intersection(edge.intersection_b_id)
+
+        ax, ay = self.board_to_screen(a.x, a.y)
+        bx, by = self.board_to_screen(b.x, b.y)
+
+        x = (ax + bx) // 2
+        y = (ay + by) // 2
+
+        self.selected_edge_id = edge_id
+        self.selected_intersection_id = None
+        self.context_popup_kind = "edge"
+        self.context_popup_anchor = (x, y)
+        self.context_popup_rects = {}
+
+        button_w = 72
+        button_h = 58
+
+        popup_x = max(10, min(self.right_panel_x - 100, x - 36))
+        popup_y = max(10, y - 94)
+
+        self.context_popup_rects["build_road"] = pygame.Rect(popup_x, popup_y, button_w, button_h)
+        self.game_state.status_text = f"Confirm road at edge {edge_id}."
+
+    def clear_context_popup(self) -> None:
+        self.context_popup_rects = {}
+        self.context_popup_anchor = None
+        self.context_popup_kind = None
+
+    def context_action_available(self, action: str) -> bool:
+        if getattr(self.game_state, "must_discard", False):
+            return False
+
+        if self.game_state.must_move_robber:
+            return False
+
+        if self.game_state.selected_action in ("year_of_plenty_choice", "monopoly_choice"):
+            return False
+
+        if self.selected_intersection_id is not None:
+            if self.game_state.phase == "initial_setup":
+                step = self.game_state.get_initial_step()
+
+                if step is None:
+                    return False
+
+                player_id, expected_action, _ = step
+
+                return (
+                    player_id == 0
+                    and expected_action == "settlement"
+                    and action == "build_settlement"
+                    and can_place_initial_settlement(self.board, self.selected_intersection_id)
+                )
+
+            if self.game_state.current_player_id != 0:
+                return False
+
+            if action == "build_settlement":
+                return (
+                    self.game_state.phase == "normal"
+                    and self.game_state.has_rolled
+                    and can_build_settlement(
+                        self.board,
+                        self.game_state.get_player(0),
+                        self.selected_intersection_id,
+                    )
+                )
+
+            if action == "build_city":
+                return (
+                    self.game_state.phase == "normal"
+                    and self.game_state.has_rolled
+                    and can_build_city(
+                        self.board,
+                        self.game_state.get_player(0),
+                        self.selected_intersection_id,
+                    )
+                )
+
+        if self.selected_edge_id is not None:
+            if self.game_state.phase == "initial_setup":
+                step = self.game_state.get_initial_step()
+
+                if step is None:
+                    return False
+
+                player_id, expected_action, _ = step
+                pending_settlement = self.game_state.pending_initial_settlement_id
+
+                return (
+                    player_id == 0
+                    and expected_action == "road"
+                    and action == "build_road"
+                    and pending_settlement is not None
+                    and can_place_initial_road(
+                        self.board,
+                        self.selected_edge_id,
+                        pending_settlement,
+                    )
+                )
+
+            if self.game_state.current_player_id != 0:
+                return False
+
+            if action == "build_road":
+                if self.game_state.selected_action == "road_building_dev":
+                    return can_build_free_road(
+                        self.board,
+                        self.game_state.get_player(0),
+                        self.selected_edge_id,
+                    )
+
+                return (
+                    self.game_state.phase == "normal"
+                    and self.game_state.has_rolled
+                    and can_build_road(
+                        self.board,
+                        self.game_state.get_player(0),
+                        self.selected_edge_id,
+                    )
+                )
+
+        return False
+
+    def get_context_action_icon(self, action: str) -> str:
+        if action == "build_settlement":
+            return "S"
+
+        if action == "build_city":
+            return "C"
+
+        if action == "build_road":
+            return "R"
+
+        return "?"
+
+    def get_context_action_label(self, action: str) -> str:
+        if action == "build_settlement":
+            return "Settle"
+
+        if action == "build_city":
+            return "City"
+
+        if action == "build_road":
+            return "Road"
+
+        return "Action"
+
+    def handle_context_popup_click(self, mouse_pos: tuple[int, int]) -> bool:
+        for action, rect in self.context_popup_rects.items():
+            if not rect.collidepoint(mouse_pos):
+                continue
+
+            if not self.context_action_available(action):
+                self.game_state.status_text = f"Cannot {self.get_context_action_label(action).lower()} there."
+                return True
+
+            if action == "build_settlement" and self.selected_intersection_id is not None:
+                if self.game_state.phase == "initial_setup":
+                    self.game_state.handle_intersection_click(self.selected_intersection_id)
+                else:
+                    self.game_state.selected_action = "build_settlement"
+                    self.game_state.handle_intersection_click(self.selected_intersection_id)
+
+            elif action == "build_city" and self.selected_intersection_id is not None:
+                self.game_state.selected_action = "build_city"
+                self.game_state.handle_intersection_click(self.selected_intersection_id)
+
+            elif action == "build_road" and self.selected_edge_id is not None:
+                if self.game_state.phase == "initial_setup":
+                    self.game_state.handle_edge_click(self.selected_edge_id)
+                else:
+                    if self.game_state.selected_action != "road_building_dev":
+                        self.game_state.selected_action = "build_road"
+
+                    self.game_state.handle_edge_click(self.selected_edge_id)
+
+            self.clear_context_popup()
+            self.auto_run_bot_if_needed()
+            return True
+
+        return False
+
+    # -------------------------
+    # Development-card click handling
+    # -------------------------
+
+    def handle_development_card_click(self, mouse_pos: tuple[int, int]) -> bool:
+        for card_type, rect in self.dev_card_rects.items():
+            if not rect.collidepoint(mouse_pos):
+                continue
+
+            if card_type == "victory_point":
+                self.game_state.status_text = "Victory point cards count automatically."
+                return True
+
+            if not self.dev_card_is_playable(card_type):
+                self.game_state.play_development_card(0, card_type)
+                return True
+
+            self.cancel_trade_mode()
+            self.clear_context_popup()
+            self.selected_robber_tile_id = None
+
+            self.game_state.play_development_card(0, card_type)
+            return True
+
+        return False
+
+    def handle_development_choice_click(self, mouse_pos: tuple[int, int]) -> bool:
+        selected_action = getattr(self.game_state, "selected_action", None)
+
+        if selected_action not in ("year_of_plenty_choice", "monopoly_choice"):
+            return False
+
+        for resource, rect in self.resource_choice_rects.items():
+            if not rect.collidepoint(mouse_pos):
+                continue
+
+            if selected_action == "year_of_plenty_choice":
+                self.game_state.choose_year_of_plenty_resource(0, resource)
+                return True
+
+            if selected_action == "monopoly_choice":
+                self.game_state.play_monopoly_card(0, resource)
+                return True
+
+        return False
+
+    def dev_card_is_playable(self, card_type: str) -> bool:
+        if card_type == "victory_point":
+            return False
+
+        if self.game_state.phase != "normal":
+            return False
+
+        if self.game_state.current_player_id != 0:
+            return False
+
+        if getattr(self.game_state, "must_discard", False):
+            return False
+
+        if self.game_state.must_move_robber:
+            return False
+
+        if self.game_state.selected_action in ("road_building_dev", "year_of_plenty_choice", "monopoly_choice"):
+            return False
+
+        player = self.game_state.get_player(0)
+        self.game_state.ensure_development_fields(player)
+
+        if player.has_played_development_card_this_turn:
+            return False
+
+        return self.game_state.playable_development_card_count(0, card_type) > 0
+
+    # -------------------------
+    # Dice drawing
+    # -------------------------
+
+    def draw_die(self, x: int, y: int, value: int | None, size: int = 42) -> None:
+        die_rect = pygame.Rect(x, y, size, size)
         pygame.draw.rect(self.screen, (255, 255, 255), die_rect, border_radius=6)
         pygame.draw.rect(self.screen, (0, 0, 0), die_rect, 2, border_radius=6)
 
         if value is None:
-            dash = self.medium_font.render("-", True, (0, 0, 0))
+            dash = self.small_font.render("-", True, (0, 0, 0))
             dash_rect = dash.get_rect(center=die_rect.center)
             self.screen.blit(dash, dash_rect)
             return
@@ -431,118 +1296,66 @@ class CatanGUI:
             6: [(0.25, 0.2), (0.75, 0.2), (0.25, 0.5), (0.75, 0.5), (0.25, 0.8), (0.75, 0.8)],
         }
 
+        pip_radius = max(3, size // 10)
+
         for px, py in pip_positions[value]:
-            pip_x = int(x + px * 42)
-            pip_y = int(y + py * 42)
-            pygame.draw.circle(self.screen, (0, 0, 0), (pip_x, pip_y), 4)
+            pip_x = int(x + px * size)
+            pip_y = int(y + py * size)
+            pygame.draw.circle(self.screen, (0, 0, 0), (pip_x, pip_y), pip_radius)
 
-    def draw_trade_panel(self) -> None:
-        panel = pygame.Rect(1090, 195, 185, 100)
-        pygame.draw.rect(self.screen, (245, 245, 245), panel, border_radius=8)
-        pygame.draw.rect(self.screen, (0, 0, 0), panel, 2, border_radius=8)
+    # -------------------------
+    # Log helpers
+    # -------------------------
 
-        title = self.medium_font.render("Trade", True, (0, 0, 0))
-        self.screen.blit(title, (1105, 205))
+    def update_gui_log(self) -> None:
+        current_status = getattr(self.game_state, "status_text", "")
 
-        if not self.trade_mode:
-            line_1 = "Click Trade,"
-            line_2 = "then card -> card"
-        elif self.trade_give_resource is None:
-            line_1 = "Choose card"
-            line_2 = "to give."
-        else:
-            ratio = self.game_state.get_player_trade_ratio(0, self.trade_give_resource)
-            line_1 = f"Give {ratio} {self.trade_give_resource}"
-            line_2 = "Choose receive."
+        if current_status and current_status != self.last_seen_status_text:
+            self.gui_log.append(current_status)
+            self.last_seen_status_text = current_status
 
-        text_1 = self.small_font.render(line_1, True, (0, 0, 0))
-        text_2 = self.small_font.render(line_2, True, (0, 0, 0))
+        external_logs = self.get_external_log_lines()
 
-        self.screen.blit(text_1, (1105, 237))
-        self.screen.blit(text_2, (1105, 260))
+        for line in external_logs:
+            if line and line not in self.gui_log:
+                self.gui_log.append(line)
 
-    def draw_resource_cards(self) -> None:
-        """
-        Draws clickable human resource cards at the bottom of the screen.
-        """
+        if len(self.gui_log) > 80:
+            self.gui_log = self.gui_log[-80:]
 
-        human = self.game_state.get_player(0)
+    def get_external_log_lines(self) -> list[str]:
+        possible_names = ["game_log", "event_log", "action_log", "history", "log"]
 
-        card_width = 105
-        card_height = 58
-        gap = 12
-        start_x = 20
-        start_y = self.height - 170
+        for name in possible_names:
+            value = getattr(self.game_state, name, None)
 
-        self.resource_card_rects = {}
+            if isinstance(value, list):
+                return [str(item) for item in value[-20:]]
 
-        title = self.medium_font.render("Your Resource Deck", True, (0, 0, 0))
-        self.screen.blit(title, (start_x, start_y - 28))
+        return []
 
-        for i, resource in enumerate(self.resource_types):
-            x = start_x + i * (card_width + gap)
-            y = start_y
+    def wrap_text(self, text: str, max_chars: int) -> list[str]:
+        words = text.split()
+        lines = []
+        current = ""
 
-            rect = pygame.Rect(x, y, card_width, card_height)
-            self.resource_card_rects[resource] = rect
-
-            color = self.terrain_colors[resource]
-
-            if self.trade_give_resource == resource:
-                border_color = (255, 255, 255)
-                border_width = 5
-            elif self.trade_receive_resource == resource:
-                border_color = (255, 230, 0)
-                border_width = 5
+        for word in words:
+            if len(current) + len(word) + 1 <= max_chars:
+                if current:
+                    current += " "
+                current += word
             else:
-                border_color = (0, 0, 0)
-                border_width = 2
+                if current:
+                    lines.append(current)
+                current = word
 
-            pygame.draw.rect(self.screen, color, rect, border_radius=8)
-            pygame.draw.rect(self.screen, border_color, rect, border_width, border_radius=8)
+        if current:
+            lines.append(current)
 
-            name_text = self.small_font.render(resource.capitalize(), True, (0, 0, 0))
-            count_text = self.font.render(str(human.resources[resource]), True, (0, 0, 0))
+        if not lines:
+            lines.append("")
 
-            self.screen.blit(name_text, (x + 8, y + 8))
-            self.screen.blit(count_text, (x + 8, y + 28))
-
-            if self.game_state.phase == "normal":
-                ratio = self.game_state.get_player_trade_ratio(0, resource)
-                ratio_text = self.small_font.render(f"{ratio}:1", True, (0, 0, 0))
-                self.screen.blit(ratio_text, (x + 65, y + 32))
-
-    def draw_player_panels(self) -> None:
-        human = self.game_state.get_player(0)
-        bot = self.game_state.get_player(1)
-
-        human_rect = pygame.Rect(20, self.height - 92, 560, 72)
-        bot_rect = pygame.Rect(610, self.height - 92, 560, 72)
-
-        self.draw_single_player_panel(human_rect, human)
-        self.draw_single_player_panel(bot_rect, bot)
-
-    def draw_single_player_panel(self, rect: pygame.Rect, player) -> None:
-        pygame.draw.rect(self.screen, (245, 245, 245), rect, border_radius=8)
-        pygame.draw.rect(self.screen, player.color, rect, 4, border_radius=8)
-
-        title = self.medium_font.render(
-            f"{player.name} | VP: {player.victory_points}",
-            True,
-            (0, 0, 0),
-        )
-        self.screen.blit(title, (rect.x + 10, rect.y + 8))
-
-        resources = (
-            f"Brick {player.resources['brick']}   "
-            f"Lumber {player.resources['lumber']}   "
-            f"Wool {player.resources['wool']}   "
-            f"Grain {player.resources['grain']}   "
-            f"Ore {player.resources['ore']}"
-        )
-
-        resource_surface = self.small_font.render(resources, True, (0, 0, 0))
-        self.screen.blit(resource_surface, (rect.x + 10, rect.y + 36))
+        return lines
 
     # -------------------------
     # Click detection
@@ -638,6 +1451,15 @@ class CatanGUI:
     # -------------------------
 
     def handle_mouse_click(self, mouse_pos: tuple[int, int]) -> None:
+        if self.handle_context_popup_click(mouse_pos):
+            return
+
+        if self.handle_development_choice_click(mouse_pos):
+            return
+
+        if self.handle_development_card_click(mouse_pos):
+            return
+
         if self.handle_resource_card_click(mouse_pos):
             return
 
@@ -645,6 +1467,14 @@ class CatanGUI:
             if rect.collidepoint(mouse_pos):
                 self.handle_button_click(action)
                 return
+
+        if self.is_ui_area(mouse_pos):
+            self.clear_context_popup()
+            return
+
+        if getattr(self.game_state, "must_discard", False):
+            self.game_state.status_text = "Discard cards before taking board actions."
+            return
 
         if self.game_state.must_move_robber:
             clicked_tile = self.find_clicked_tile(mouse_pos)
@@ -659,39 +1489,72 @@ class CatanGUI:
                 self.selected_robber_tile_id = clicked_tile
                 self.selected_intersection_id = None
                 self.selected_edge_id = None
+                self.clear_context_popup()
 
                 self.game_state.status_text = (
                     f"Selected tile {clicked_tile} for robber. "
-                    f"Click Place Robber to confirm."
+                    f"Click Robber to confirm."
                 )
                 return
 
-            self.game_state.status_text = "Click a tile, then click Place Robber."
+            self.game_state.status_text = "Click a tile, then click Robber."
             return
 
         clicked_intersection = self.find_clicked_intersection(mouse_pos)
 
         if clicked_intersection is not None:
-            self.selected_intersection_id = clicked_intersection
-            self.selected_edge_id = None
-            self.selected_robber_tile_id = None
-            self.game_state.handle_intersection_click(clicked_intersection)
-            self.auto_run_bot_if_needed()
+            self.open_intersection_popup(clicked_intersection)
             return
 
         clicked_edge = self.find_clicked_edge(mouse_pos)
 
         if clicked_edge is not None:
-            self.selected_edge_id = clicked_edge
-            self.selected_intersection_id = None
-            self.selected_robber_tile_id = None
-            self.game_state.handle_edge_click(clicked_edge)
-            self.auto_run_bot_if_needed()
+            self.open_edge_popup(clicked_edge)
             return
 
+        self.clear_context_popup()
         self.game_state.status_text = "Clicked empty space."
 
+    def is_ui_area(self, mouse_pos: tuple[int, int]) -> bool:
+        return (
+            mouse_pos[0] >= self.right_panel_x
+            or self.bottom_hud_rect.collidepoint(mouse_pos)
+        )
+
     def handle_button_click(self, action: str) -> None:
+        if not self.button_is_available(action):
+            if action == "roll_dice":
+                self.game_state.status_text = "You cannot roll right now."
+            elif action == "next_move":
+                self.game_state.status_text = "You cannot end your turn right now."
+            elif action == "place_robber":
+                self.game_state.status_text = "Select a robber tile first."
+            elif action == "trade":
+                self.game_state.status_text = "You must roll before trading."
+            elif action == "buy_development_card":
+                self.game_state.buy_development_card(0)
+            elif action == "confirm_discard":
+                selected_total = sum(self.discard_selection.values())
+                required = getattr(self.game_state, "discard_required_count", 0)
+                self.game_state.status_text = f"Select exactly {required} card(s). Currently selected {selected_total}."
+            else:
+                self.game_state.status_text = "That action is not available right now."
+
+            return
+
+        self.clear_context_popup()
+
+        if action == "confirm_discard":
+            success = self.game_state.discard_selected_resources(
+                player_id=0,
+                selected_discards=self.discard_selection,
+            )
+
+            if success:
+                self.discard_selection = {resource: 0 for resource in self.resource_types}
+
+            return
+
         if action == "roll_dice":
             self.cancel_trade_mode()
             self.selected_robber_tile_id = None
@@ -706,28 +1569,29 @@ class CatanGUI:
             self.confirm_place_robber()
 
         elif action == "trade":
-            if not self.button_is_available("trade"):
-                self.game_state.status_text = "You must be in your normal turn and roll dice before trading."
-                return
-
             self.trade_mode = True
             self.trade_give_resource = None
             self.trade_receive_resource = None
+            self.trade_selected_count = 0
+            self.receive_card_rects = {}
             self.game_state.selected_action = "trade"
-            self.game_state.status_text = "Trade mode: click resource to give, then resource to receive."
+            self.game_state.status_text = "Trade mode: click the cards to give."
 
-        else:
+        elif action == "buy_development_card":
             self.cancel_trade_mode()
-            self.selected_robber_tile_id = None
-            self.game_state.set_action(action)
+            self.game_state.buy_development_card(0)
 
     def confirm_place_robber(self) -> None:
         if not self.game_state.must_move_robber:
             self.game_state.status_text = "Robber does not need to be moved right now."
             return
 
+        if getattr(self.game_state, "must_discard", False):
+            self.game_state.status_text = "Discard cards before moving the robber."
+            return
+
         if self.selected_robber_tile_id is None:
-            self.game_state.status_text = "Select a tile first, then click Place Robber."
+            self.game_state.status_text = "Select a tile first, then click Robber."
             return
 
         success = self.game_state.move_robber(
@@ -737,39 +1601,98 @@ class CatanGUI:
 
         if success:
             self.selected_robber_tile_id = None
+            self.auto_run_bot_if_needed()
 
     def handle_resource_card_click(self, mouse_pos: tuple[int, int]) -> bool:
-        """
-        Handles clicking resource cards during trade mode.
-        Returns True if a resource card was clicked.
-        """
+        human = self.game_state.get_player(0)
 
-        if not self.trade_mode:
-            return False
+        if self.trade_mode and self.trade_give_resource is not None:
+            ratio = self.game_state.get_player_trade_ratio(0, self.trade_give_resource)
+
+            if self.trade_selected_count >= ratio:
+                for resource, rect in self.receive_card_rects.items():
+                    if rect.collidepoint(mouse_pos):
+                        self.trade_receive_resource = resource
+
+                        success = self.game_state.trade_with_bank(
+                            player_id=0,
+                            give_resource=self.trade_give_resource,
+                            receive_resource=self.trade_receive_resource,
+                        )
+
+                        if success:
+                            self.cancel_trade_mode()
+                        else:
+                            self.trade_receive_resource = None
+
+                        return True
 
         for resource, rect in self.resource_card_rects.items():
-            if rect.collidepoint(mouse_pos):
+            if not rect.collidepoint(mouse_pos):
+                continue
+
+            if getattr(self.game_state, "must_discard", False):
+                selected_total = sum(self.discard_selection.values())
+
+                if selected_total >= self.game_state.discard_required_count:
+                    self.game_state.status_text = "You already selected enough cards. Click Discard."
+                    return True
+
+                if self.discard_selection[resource] >= human.resources[resource]:
+                    self.game_state.status_text = f"No more {resource} available to select."
+                    return True
+
+                self.discard_selection[resource] += 1
+                remaining = self.game_state.get_discard_remaining_count(self.discard_selection)
+
+                if remaining == 0:
+                    self.game_state.status_text = "Discard selection ready. Click Discard."
+                else:
+                    self.game_state.status_text = f"Select {remaining} more card(s) to discard."
+
+                return True
+
+            if self.trade_mode:
                 if self.trade_give_resource is None:
                     self.trade_give_resource = resource
+                    self.trade_selected_count = 1
                     ratio = self.game_state.get_player_trade_ratio(0, resource)
+
+                    if ratio == 1:
+                        self.game_state.status_text = "Choose resource to receive."
+                    else:
+                        self.game_state.status_text = (
+                            f"Selected 1/{ratio} {resource}. "
+                            f"Click more {resource} to give."
+                        )
+
+                    return True
+
+                if resource != self.trade_give_resource:
                     self.game_state.status_text = (
-                        f"Giving {resource}. Need {ratio}:1. "
-                        f"Now click resource to receive."
+                        f"Bank trades must use the same resource. "
+                        f"Keep selecting {self.trade_give_resource}."
                     )
                     return True
 
-                self.trade_receive_resource = resource
+                ratio = self.game_state.get_player_trade_ratio(0, resource)
 
-                success = self.game_state.trade_with_bank(
-                    player_id=0,
-                    give_resource=self.trade_give_resource,
-                    receive_resource=self.trade_receive_resource,
-                )
+                if self.trade_selected_count >= ratio:
+                    self.game_state.status_text = "Now choose resource to receive."
+                    return True
 
-                if success:
-                    self.cancel_trade_mode()
+                if self.trade_selected_count >= human.resources[resource]:
+                    self.game_state.status_text = f"You do not have more {resource} to select."
+                    return True
+
+                self.trade_selected_count += 1
+
+                if self.trade_selected_count >= ratio:
+                    self.game_state.status_text = "Enough cards selected. Choose resource to receive."
                 else:
-                    self.trade_receive_resource = None
+                    self.game_state.status_text = (
+                        f"Selected {self.trade_selected_count}/{ratio} {resource}."
+                    )
 
                 return True
 
@@ -784,18 +1707,22 @@ class CatanGUI:
             self.game_state.status_text = "It is not your turn."
             return
 
+        if getattr(self.game_state, "must_discard", False):
+            self.game_state.status_text = "Discard cards before ending your turn."
+            return
+
         if self.game_state.must_move_robber:
             self.game_state.status_text = "Place the robber before ending your turn."
+            return
+
+        if self.game_state.selected_action in ("road_building_dev", "year_of_plenty_choice", "monopoly_choice"):
+            self.game_state.status_text = "Finish your development card action before ending your turn."
             return
 
         self.game_state.end_turn()
         self.auto_run_bot_if_needed()
 
     def auto_run_bot_if_needed(self) -> None:
-        """
-        Runs bot moves automatically whenever the game state says it is the bot's turn.
-        """
-
         safety_counter = 0
 
         while self.game_state.current_player_id == 1 and safety_counter < 10:
@@ -812,11 +1739,26 @@ class CatanGUI:
         self.trade_mode = False
         self.trade_give_resource = None
         self.trade_receive_resource = None
+        self.trade_selected_count = 0
+        self.receive_card_rects = {}
 
         if self.game_state.selected_action == "trade":
             self.game_state.selected_action = None
 
     def button_is_available(self, action: str) -> bool:
+        if action == "confirm_discard":
+            if not getattr(self.game_state, "must_discard", False):
+                return False
+
+            selected_total = sum(self.discard_selection.values())
+            return selected_total == self.game_state.discard_required_count
+
+        if getattr(self.game_state, "must_discard", False):
+            return action == "confirm_discard"
+
+        if self.game_state.selected_action in ("year_of_plenty_choice", "monopoly_choice", "road_building_dev"):
+            return action == "place_robber" and self.game_state.must_move_robber and self.selected_robber_tile_id is not None
+
         if action == "place_robber":
             return self.game_state.must_move_robber and self.selected_robber_tile_id is not None
 
@@ -835,7 +1777,7 @@ class CatanGUI:
                 and not self.game_state.must_move_robber
             )
 
-        if action in ("build_settlement", "build_road", "build_city", "trade"):
+        if action == "trade":
             return (
                 self.game_state.phase == "normal"
                 and self.game_state.current_player_id == 0
@@ -843,13 +1785,99 @@ class CatanGUI:
                 and not self.game_state.must_move_robber
             )
 
+        if action == "buy_development_card":
+            if not hasattr(self.game_state, "can_buy_development_card"):
+                return False
+
+            old_status = self.game_state.status_text
+            can_buy = self.game_state.can_buy_development_card(0)
+            self.game_state.status_text = old_status
+            return can_buy
+
         return True
 
+    # -------------------------
+    # Utility helpers
+    # -------------------------
+
     def truncate_text(self, text: str, max_chars: int) -> str:
+        if text is None:
+            return ""
+
         if len(text) <= max_chars:
             return text
 
         return text[: max_chars - 3] + "..."
+
+    def get_selected_label(self) -> str:
+        if getattr(self.game_state, "must_discard", False):
+            selected_total = sum(self.discard_selection.values())
+            required = self.game_state.discard_required_count
+            return f"Discard {selected_total}/{required}"
+
+        if self.game_state.selected_action == "road_building_dev":
+            remaining = getattr(self.game_state, "free_roads_remaining", 0)
+            return f"Free roads {remaining}"
+
+        if self.game_state.selected_action == "year_of_plenty_choice":
+            selected = len(getattr(self.game_state, "pending_year_of_plenty_choices", []))
+            return f"Year of Plenty {selected}/2"
+
+        if self.game_state.selected_action == "monopoly_choice":
+            return "Monopoly choice"
+
+        if self.selected_intersection_id is not None:
+            return f"Intersection {self.selected_intersection_id}"
+
+        if self.selected_edge_id is not None:
+            return f"Edge {self.selected_edge_id}"
+
+        if self.selected_robber_tile_id is not None:
+            return f"Robber tile {self.selected_robber_tile_id}"
+
+        selected_action = getattr(self.game_state, "selected_action", None)
+
+        if selected_action:
+            return selected_action.replace("_", " ")
+
+        return "None"
+
+    def get_player_piece_count(self, player, piece_type: str) -> int:
+        player_id = getattr(player, "id", None)
+
+        if piece_type == "roads":
+            value = getattr(player, "roads", None)
+            if isinstance(value, list):
+                return len(value)
+
+            if player_id is not None:
+                return sum(1 for edge in self.board.edges if edge.owner == player_id)
+
+        if piece_type == "settlements":
+            value = getattr(player, "settlements", None)
+            if isinstance(value, list):
+                return len(value)
+
+            if player_id is not None:
+                return sum(
+                    1
+                    for intersection in self.board.intersections
+                    if intersection.owner == player_id and intersection.building == "settlement"
+                )
+
+        if piece_type == "cities":
+            value = getattr(player, "cities", None)
+            if isinstance(value, list):
+                return len(value)
+
+            if player_id is not None:
+                return sum(
+                    1
+                    for intersection in self.board.intersections
+                    if intersection.owner == player_id and intersection.building == "city"
+                )
+
+        return 0
 
     # -------------------------
     # Main loop
@@ -865,7 +1893,9 @@ class CatanGUI:
 
                 elif event.type == pygame.MOUSEWHEEL:
                     mouse_pos = pygame.mouse.get_pos()
-                    self.zoom_at_mouse(mouse_pos, event.y)
+
+                    if not self.is_ui_area(mouse_pos):
+                        self.zoom_at_mouse(mouse_pos, event.y)
 
                 elif event.type == pygame.MOUSEBUTTONDOWN:
                     if event.button == 1:
